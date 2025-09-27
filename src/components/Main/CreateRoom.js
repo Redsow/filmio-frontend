@@ -53,7 +53,7 @@ const CreateRoom = () => {
         setIsLoading(true);
         axios
             .post(
-                "http://localhost:8080/api/rooms/create",
+                `${process.env.REACT_APP_API_URL}/rooms/create`,
                 { name: roomName, password, description, isClosed },
                 {
                     headers: {

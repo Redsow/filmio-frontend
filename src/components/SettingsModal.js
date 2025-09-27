@@ -9,6 +9,7 @@ const SettingsModal = ({ isOpen, onClose, roomId, token, onRoomUpdate }) => {
     const [roomName, setRoomName] = useState("");
     const [loading, setLoading] = useState(false);
     const [avatarFile, setAvatarFile] = useState(null);
+    const [coverFile, setCoverFile] = useState(null);
     const [description, setDescription] = useState("");
 
     const handleBackdropClick = (e) => {
@@ -25,7 +26,7 @@ const SettingsModal = ({ isOpen, onClose, roomId, token, onRoomUpdate }) => {
         setLoading(true);
         try {
             await axios.put(
-                `http://localhost:8080/api/rooms/${roomId}/update-password`,
+                `${process.env.REACT_APP_API_URL}/rooms/${roomId}/update-password`,
                 { newPassword },
                 { headers: { Authorization: `Bearer ${token}` } }
             );
@@ -47,7 +48,7 @@ const SettingsModal = ({ isOpen, onClose, roomId, token, onRoomUpdate }) => {
         setLoading(true);
         try {
             const response = await axios.put(
-                `http://localhost:8080/api/rooms/${roomId}/update-name`,
+                `${process.env.REACT_APP_API_URL}/rooms/${roomId}/update-name`,
                 { name: roomName },
                 { headers: { Authorization: `Bearer ${token}` } }
             );
@@ -63,8 +64,12 @@ const SettingsModal = ({ isOpen, onClose, roomId, token, onRoomUpdate }) => {
         }
     };
 
-    const handleFileChange = (e) => {
+    const handleAvatarFileChange = (e) => {
         setAvatarFile(e.target.files[0]);
+    };
+
+    const handleCoverFileChange = (e) => {
+        setCoverFile(e.target.files[0]);
     };
 
     const handleUploadAvatar = async () => {
@@ -79,7 +84,7 @@ const SettingsModal = ({ isOpen, onClose, roomId, token, onRoomUpdate }) => {
         setLoading(true);
         try {
             const response = await axios.post(
-                `http://localhost:8080/api/rooms/${roomId}/upload-avatar`,
+                `${process.env.REACT_APP_API_URL}/rooms/${roomId}/upload-avatar`,
                 formData,
                 {
                     headers: {
@@ -99,6 +104,38 @@ const SettingsModal = ({ isOpen, onClose, roomId, token, onRoomUpdate }) => {
         }
     };
 
+    const handleUploadCover = async () => {
+        if (!coverFile) {
+            toast.error("Выберите файл для загрузки обложки!");
+            return;
+        }
+
+        const formData = new FormData();
+        formData.append("file", coverFile);
+
+        setLoading(true);
+        try {
+            const response = await axios.post(
+                `${process.env.REACT_APP_API_URL}/rooms/${roomId}/upload-cover`,
+                formData,
+                {
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                        "Content-Type": "multipart/form-data",
+                    },
+                }
+            );
+            const updatedRoom = response.data;
+            onRoomUpdate(updatedRoom);
+            toast.success("Обложка успешно загружена!");
+        } catch (error) {
+            console.error("Ошибка при загрузке обложки:", error);
+            toast.error("Не удалось загрузить обложку.");
+        } finally {
+            setLoading(false);
+        }
+    };
+
     const handleUpdateDescription = async () => {
         if (!description) {
             toast.error("Введите новое описание комнаты!");
@@ -107,7 +144,7 @@ const SettingsModal = ({ isOpen, onClose, roomId, token, onRoomUpdate }) => {
         setLoading(true);
         try {
             const response = await axios.put(
-                `http://localhost:8080/api/rooms/${roomId}/update-description`,
+                `${process.env.REACT_APP_API_URL}/rooms/${roomId}/update-description`,
                 { description },
                 { headers: { Authorization: `Bearer ${token}` } }
             );
@@ -218,6 +255,7 @@ const SettingsModal = ({ isOpen, onClose, roomId, token, onRoomUpdate }) => {
                         {loading ? <Cliploader size={20} color="white" /> : "Изменить"}
                     </button>
                 </div>
+
                 {/* Загрузка аватара комнаты */}
                 <div className="mb-8 rounded-3xl shadow-lg bg-white dark:bg-neutral-900 p-6">
                     <h3 className="text-lg font-semibold text-neutral-900 dark:text-white mb-4">
@@ -226,7 +264,7 @@ const SettingsModal = ({ isOpen, onClose, roomId, token, onRoomUpdate }) => {
                     </h3>
                     <input
                         type="file"
-                        onChange={handleFileChange}
+                        onChange={handleAvatarFileChange}
                         className="mb-4 w-full text-sm text-neutral-700 dark:text-neutral-300
                         file:mr-4 file:py-2 file:px-4
                         file:rounded-lg file:border-0
@@ -237,11 +275,39 @@ const SettingsModal = ({ isOpen, onClose, roomId, token, onRoomUpdate }) => {
                     <button
                         onClick={handleUploadAvatar}
                         disabled={loading}
-                        className="mt-4 px-4 py-2 text-sm font-semibold text-white bg-blue-600 dark:bg-blue-500 rounded-full shadow-sm hover:bg-blue-700 dark:hover:bg-blue-600 focus:outline-none "
+                        className="mt-4 px-4 py-2 text-sm font-semibold text-white bg-blue-600 dark:bg-blue-500 rounded-full shadow-sm hover:bg-blue-700 dark:hover:bg-blue-600 focus:outline-none"
                     >
                         {loading ? <Cliploader size={20} color="white" /> : "Загрузить"}
                     </button>
                 </div>
+
+                {/* Загрузка обложки комнаты */}
+                <div className="mb-8 rounded-3xl shadow-lg bg-white dark:bg-neutral-900 p-6">
+                    <h3 className="text-lg font-semibold text-neutral-900 dark:text-white mb-4">
+                        <i className="fas fa-image mr-2"></i>
+                        Загрузить обложку комнаты
+                    </h3>
+                    <input
+                        type="file"
+                        onChange={handleCoverFileChange}
+                        accept="image/*"
+                        className="mb-4 w-full text-sm text-neutral-700 dark:text-neutral-300
+                        file:mr-4 file:py-2 file:px-4
+                        file:rounded-lg file:border-0
+                        file:text-sm file:font-semibold
+                        file:bg-neutral-200 dark:file:bg-neutral-700 file:text-neutral-700 dark:file:text-neutral-200
+                        hover:file:bg-neutral-300 dark:hover:file:bg-neutral-600"
+                    />
+                    <button
+                        onClick={handleUploadCover}
+                        disabled={loading}
+                        className="mt-4 px-4 py-2 text-sm font-semibold text-white bg-blue-600 dark:bg-blue-500 rounded-full shadow-sm hover:bg-blue-700 dark:hover:bg-blue-600 focus:outline-none"
+                    >
+                        {loading ? <Cliploader size={20} color="white" /> : "Загрузить"}
+                    </button>
+                </div>
+
+                {/* Обновление описания комнаты */}
                 <div className="mb-8 rounded-3xl shadow-lg bg-white dark:bg-neutral-900 p-6">
                     <h3 className="text-lg font-semibold text-neutral-900 dark:text-white mb-4">
                         <i className="fas fa-edit mr-2"></i>

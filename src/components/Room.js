@@ -2,12 +2,15 @@ import React, { useEffect, useState, useCallback, useRef } from "react";
 import SockJS from "sockjs-client";
 import { Stomp } from "@stomp/stompjs";
 import axios from "axios";
-import {useParams, useNavigate, Link} from "react-router-dom";
-import Chat from "./Chat";
+import { useParams, useNavigate, Link } from "react-router-dom";
+import Chat from "./Main/Chat";
 import toast from "react-hot-toast";
 import SettingsModal from "./SettingsModal";
-import {AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import VideoPlayer from "./VideoPlayer";
+import { FaSync } from "react-icons/fa";
+import PingCounter from "./PingCounter";
+import RemovedFromRoomModal from "./RemovedFromRoomModal";
 
 const Room = () => {
     const { id } = useParams();
@@ -27,105 +30,531 @@ const Room = () => {
     const [isParticipantsModalOpen, setIsParticipantsModalOpen] = useState(false);
     const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
     const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false);
+    const connectionAttemptedRef = useRef(false);
 
+    const lastControlRef = useRef(null);
+    const seekToleranceSec = 3; // Допустимая разница для автоматической синхронизации в секундах
+    const syncIntervalRef = useRef(null);
+    const lastSeekTimeRef = useRef(null);
+
+    const [isRemovedModalOpen, setIsRemovedModalOpen] = useState(false);
+    const [removalMessage, setRemovalMessage] = useState("");
+
+    const [latency, setLatency] = useState(1);
+    const pingIntervalRef = useRef();
+    const pingTimestampRef = useRef(null);
+
+
+    const sendPing = useCallback(() => {
+        if (stompClient && connected) {
+            const pingTime = Date.now();
+            pingTimestampRef.current = pingTime;
+
+            console.log('Sending ping at:', pingTime);
+            stompClient.send(`/app/ping/${id}`, {}, JSON.stringify({
+                username,
+                timestamp: pingTime
+            }));
+        }
+    }, [stompClient, connected, id, username]);
+
+    const startPing = useCallback(() => {
+        if (pingIntervalRef.current) {
+            clearInterval(pingIntervalRef.current);
+        }
+
+        sendPing();
+
+        pingIntervalRef.current = setInterval(sendPing, 5000);
+    }, [sendPing]);
+
+    useEffect(() => {
+        if (stompClient) {
+            console.log('Subscribing to pong messages');
+
+            const sub = stompClient.subscribe(`/user/queue/pong`, (message) => {
+                const receiveTime = Date.now();
+                console.log('Received pong at:', receiveTime);
+
+                try {
+                    const data = JSON.parse(message.body);
+                    console.log('Pong message content:', data);
+
+                    if (data.timestamp !== pingTimestampRef.current) {
+                        console.log('Ignoring outdated pong message');
+                        return;
+                    }
+
+                    const { timestamp } = data;
+
+                    const rtt = receiveTime - timestamp;
+                    console.log('RTT (round-trip time):', rtt, 'ms');
+
+                    // Пинг - это половина RTT
+                    const calculatedPing = Math.max(1, Math.round(rtt / 2));
+                    console.log('Calculated ping:', calculatedPing, 'ms');
+
+                    // Обновляем состояние только если значение изменилось
+                    setLatency(prevLatency => {
+                        if (prevLatency !== calculatedPing) {
+                            console.log('Updating latency from', prevLatency, 'to', calculatedPing);
+                            return calculatedPing;
+                        }
+                        return prevLatency;
+                    });
+                } catch (error) {
+                    console.error('Error processing ping response:', error);
+                    console.error('Message body:', message.body);
+                }
+            });
+
+            // Запускаем пинг сразу после подписки
+            startPing();
+
+            return () => {
+                console.log('Unsubscribing from pong messages');
+                sub.unsubscribe();
+                if (pingIntervalRef.current) {
+                    clearInterval(pingIntervalRef.current);
+                    pingIntervalRef.current = null;
+                }
+            };
+        }
+    }, [stompClient, startPing]);
+
+    const sendSyncResponse = useCallback(() => {
+        if (!playerRef.current || !stompClient) return;
+
+        const currentTime = playerRef.current.getCurrentTime() || 0;
+        stompClient.send(`/app/video/${id}`, {}, JSON.stringify({
+            type: isPlaying ? "PLAY" : "PAUSE",
+            timestamp: currentTime,
+            videoUrl: videoUrl,
+            initiator: username,
+            sentAt: Date.now(),
+            playing: isPlaying
+        }));
+    }, [stompClient, id, username, isPlaying, videoUrl]);
 
     const handleVideoControl = useCallback((control) => {
-        console.log("Обработка события управления видео:", control);
+        const now = Date.now();
+        const adjustedDelay = latency > 0 ? latency : (now - control.sentAt)/2;
+        const adjustedTime = control.timestamp + (adjustedDelay / 1000);
+
+        console.log(`Получено управление: ${control.type}, время: ${adjustedTime}`);
+
+        // Сохраняем последнее управление
+        lastControlRef.current = {
+            ...control,
+            timestamp: adjustedTime,
+            receivedAt: now
+        };
+
         switch (control.type) {
             case "UPDATE_URL":
                 setVideoUrl(control.videoUrl);
+                if (playerRef.current) {
+                    playerRef.current.seekTo(0);
+                    setIsPlaying(false);
+                }
                 break;
             case "PLAY":
-                setIsPlaying(true);
+                if (playerRef.current) {
+                    const currentTime = playerRef.current.getCurrentTime();
+                    const timeDiff = Math.abs(currentTime - adjustedTime);
+
+                    if (timeDiff > seekToleranceSec) {
+                        playerRef.current.seekTo(adjustedTime);
+                    }
+
+                    // Добавляем небольшую задержку для выполнения seekTo
+                    setTimeout(() => {
+                        if (playerRef.current) {
+                            playerRef.current.play();
+                            setIsPlaying(true);
+                        }
+                    }, 100);
+                }
                 break;
             case "PAUSE":
-                setIsPlaying(false);
+                console.log('Handling PAUSE control, adjustedTime:', adjustedTime);
+                if (playerRef.current) {
+                    console.log('Calling pause on player');
+                    playerRef.current.pause();
+                    setIsPlaying(false);
+                    setTimeout(() => {
+                        if (playerRef.current) {
+                            playerRef.current.seekTo(adjustedTime);
+                        }
+                    }, 50);
+                }
                 break;
             case "SEEK":
                 if (playerRef.current) {
-                    playerRef.current.seekTo(control.timestamp);
+                    playerRef.current.seekTo(adjustedTime);
                 }
                 break;
-            default:
-                console.warn("Неизвестный тип управления видео:", control.type);
+            case "SYNC_REQUEST":
+                sendSyncResponse();
+                break;
+            case "FORCE_SYNC":
+                if (playerRef.current) {
+                    playerRef.current.seekTo(adjustedTime);
+                    if (control.playing) {
+                        setTimeout(() => {
+                            if (playerRef.current) {
+                                playerRef.current.play();
+                                setIsPlaying(true);
+                            }
+                        }, 100);
+                    } else {
+                        playerRef.current.pause();
+                        setIsPlaying(false);
+                    }
+                }
                 break;
         }
-    }, []);
+    }, [latency, seekToleranceSec, sendSyncResponse]);
 
+    const requestSync = useCallback(() => {
+        if (!stompClient || !connected) return;
+
+        stompClient.send(`/app/video/${id}`, {}, JSON.stringify({
+            roomId: id,
+            type: "SYNC_REQUEST",
+            initiator: username,
+            sentAt: Date.now()
+        }));
+    }, [stompClient, connected, id, username]);
+
+
+    const requestForceSync = useCallback(() => {
+        if (!playerRef.current || !stompClient) return;
+
+        const currentTime = playerRef.current.getCurrentTime() || 0;
+        stompClient.send(`/app/video/${id}`, {}, JSON.stringify({
+            type: "FORCE_SYNC",
+            roomId: id,
+            timestamp: currentTime,
+            videoUrl: videoUrl,
+            initiator: username,
+            sentAt: Date.now(),
+            playing: isPlaying
+        }));
+
+        toast.success("Принудительная синхронизация отправлена");
+    }, [stompClient, id, username, videoUrl, isPlaying]);
+
+// При подключении нового пользователя
     useEffect(() => {
-        const savedParticipants = JSON.parse(localStorage.getItem("participants")) || [];
-        setParticipants(savedParticipants);
+        // Старт периодической проверки синхронизации после подключения
+        if (connected && stompClient && accessGranted) {
+            // Удаляем старый интервал если он существует
+            if (syncIntervalRef.current) {
+                clearInterval(syncIntervalRef.current);
+            }
 
-        if (connected) return;
+            // Создаем новый интервал для проверки синхронизации каждые 30 секунд
+            syncIntervalRef.current = setInterval(() => {
+                // При воспроизведении проверяем расхождение
+                if (isPlaying && lastControlRef.current && playerRef.current) {
+                    const currentTime = playerRef.current.getCurrentTime();
+                    const expectedTime = lastControlRef.current.timestamp +
+                        ((Date.now() - lastControlRef.current.sentAt) / 1000);
 
-        connectToRoom();
+                    const timeDiff = Math.abs(currentTime - expectedTime);
 
-        return () => disconnectFromRoom();
-    }, [id]);
+                    // Если отставание/опережение больше допустимого
+                    if (timeDiff > seekToleranceSec) {
+                        console.log(`Автокоррекция расхождения времени: ${currentTime} -> ${expectedTime}`);
+                        playerRef.current.seekTo(expectedTime);
+                    }
+                }
+            }, 30000); // Проверка каждые 30 секунд
 
-    useEffect(() => {
-        const savedAccessGranted = JSON.parse(localStorage.getItem("accessGranted"));
-        const savedRoom = JSON.parse(localStorage.getItem("room"));
-        const savedVideoUrl = localStorage.getItem("videoUrl") || "";
-
-        const savedParticipants = JSON.parse(localStorage.getItem("participants")) || [];
-        setParticipants(savedParticipants);
-        setVideoUrl(savedVideoUrl);
-
-        if (savedAccessGranted && savedRoom && savedRoom.id === id) {
-            setAccessGranted(true);
-            setRoom(savedRoom);
-            connectToRoom();
+            // Запрашиваем начальную синхронизацию
+            requestSync();
         }
-        return () => connected && disconnectFromRoom();
-    }, [id, connected]);
 
-    const connectToRoom = async () => {
-        if (connected || stompClient) {
-            console.warn("Соединение уже активно. Пропуск повторного подключения.");
+        return () => {
+            if (syncIntervalRef.current) {
+                clearInterval(syncIntervalRef.current);
+            }
+        };
+    }, [connected, stompClient, accessGranted, isPlaying, requestSync]);
+
+    // Функция обработки удаления пользователя
+    const handleUserRemoval = useCallback((notification) => {
+        console.log("Обработка удаления пользователя:", notification);
+
+        // Отключаем WebSocket соединение
+        if (stompClient) {
+            try {
+                stompClient.disconnect();
+                setStompClient(null);
+                setConnected(false);
+            } catch (error) {
+                console.error("Ошибка при отключении WebSocket:", error);
+            }
+        }
+
+        // Очищаем интервалы
+        if (syncIntervalRef.current) {
+            clearInterval(syncIntervalRef.current);
+            syncIntervalRef.current = null;
+        }
+
+        if (pingIntervalRef.current) {
+            clearInterval(pingIntervalRef.current);
+            pingIntervalRef.current = null;
+        }
+
+        // Устанавливаем сообщение и открываем модальное окно
+        setRemovalMessage(notification);
+        setIsRemovedModalOpen(true);
+
+        // Сбрасываем состояние доступа к комнате
+        setAccessGranted(false);
+    }, [stompClient]);
+
+
+    const connectToRoom = useCallback(() => {
+        if (connected || stompClient || connectionAttemptedRef.current) {
+            console.warn("Подключение уже активно или попытка была - пропуск");
             return;
         }
 
-        const socket = new SockJS("http://localhost:8080/ws");
+        connectionAttemptedRef.current = true;
+        console.log("Инициализация нового подключения...");
+
+        const socket = new SockJS(`${process.env.REACT_APP_BASE_URL}/ws`, {
+            headers: { Authorization: `Bearer ${token}` }
+        });
+
         const client = Stomp.over(socket);
+        client.reconnectDelay = 5000;
+        client.heartbeatIncoming = 4000;
+        client.heartbeatOutgoing = 4000;
 
         client.connect(
             { Authorization: `Bearer ${token}` },
             () => {
+                console.log("Успешное подключение к WebSocket");
                 setConnected(true);
-                client.subscribe(`/topic/participants/${id}`, (message) => {
-                    setParticipants(JSON.parse(message.body));
-                });
-                client.subscribe(`/topic/video/${id}`, (message) => {
-                    const videoControl = JSON.parse(message.body);
-                    handleVideoControl(videoControl);
-                });
 
+                // Подписка на обновления участников
+                const participantSubscription = client.subscribe(
+                    `/topic/participants/${id}`,
+                    (message) => {
+                        try {
+                            const updatedParticipants = JSON.parse(message.body);
+                            setParticipants(updatedParticipants);
+                        } catch (error) {
+                            console.error("Ошибка обработки участников:", error);
+                        }
+                    }
+                );
+
+                // Подписка на события видео
+                const videoSubscription = client.subscribe(
+                    `/topic/video/${id}`,
+                    (message) => {
+                        const videoControl = JSON.parse(message.body);
+                        handleVideoControl(videoControl);
+                    }
+                );
+
+                // Подписка на персональные сообщения синхронизации
+                const syncSubscription = client.subscribe(
+                    `/user/queue/video-sync`,
+                    (message) => {
+                        const state = JSON.parse(message.body);
+                        setVideoUrl(state.videoUrl);
+                        lastControlRef.current = state;
+
+                        if (playerRef.current) {
+                            playerRef.current.seekTo(state.timestamp);
+                            if (state.type === "PLAY" || state.playing === true) {
+                                setTimeout(() => {
+                                    playerRef.current.play();
+                                    setIsPlaying(true);
+                                }, 100);
+                            } else {
+                                playerRef.current.pause();
+                                setIsPlaying(false);
+                            }
+                        }
+                    }
+                );
+
+                // Подписка на персональные уведомления об удалении из комнаты
+                const personalRemovalSubscription = client.subscribe(
+                    `/user/queue/removed`,
+                    (message) => {
+                        const notification = message.body;
+                        console.log("Получено персональное уведомление об удалении:", notification);
+                        handleUserRemoval(notification);
+                    }
+                );
+
+                // Подписка на уведомления об удалении пользователей из комнаты (топик)
+                const roomRemovalSubscription = client.subscribe(
+                    `/topic/${id}/user-removed`,
+                    (message) => {
+                        const removedUsername = message.body;
+                        console.log("Пользователь удален из комнаты:", removedUsername);
+
+                        // Если это текущий пользователь - обрабатываем удаление
+                        if (removedUsername === username) {
+                            handleUserRemoval("Вы были удалены из комнаты владельцем.");
+                        }
+                    }
+                );
+
+                // Подписка на общие уведомления комнаты
+                const notificationSubscription = client.subscribe(
+                    `/topic/${id}/notifications`,
+                    (message) => {
+                        const notification = message.body;
+                        toast.info(notification);
+                    }
+                );
+
+                // Подписка на сообщения об ошибках
+                const errorSubscription = client.subscribe(
+                    `/user/queue/error`,
+                    (message) => {
+                        const errorMessage = message.body;
+                        console.error("Получена ошибка:", errorMessage);
+                        toast.error(errorMessage);
+                    }
+                );
+
+                // Подписка на сообщения об успехе
+                const successSubscription = client.subscribe(
+                    `/user/queue/success`,
+                    (message) => {
+                        const successMessage = message.body;
+                        console.log("Получено сообщение об успехе:", successMessage);
+                        toast.success(successMessage);
+                    }
+                );
+
+
+                // Отправка JOIN только один раз
                 client.send(
                     "/app/join",
                     {},
                     JSON.stringify({ username, roomId: id, type: "JOIN" })
                 );
+
+                // Очистка при отключении
+                client.onDisconnect = () => {
+                    console.log("WebSocket отключен");
+                    participantSubscription.unsubscribe();
+                    videoSubscription.unsubscribe();
+                    syncSubscription.unsubscribe();
+                    personalRemovalSubscription.unsubscribe();
+                    roomRemovalSubscription.unsubscribe();
+                    notificationSubscription.unsubscribe();
+                    errorSubscription.unsubscribe();
+                    successSubscription.unsubscribe();
+                    setConnected(false);
+                    setStompClient(null);
+                    connectionAttemptedRef.current = false;
+                };
+
                 setStompClient(client);
             },
             (error) => {
                 console.error("Ошибка подключения WebSocket:", error);
+                connectionAttemptedRef.current = false;
+                toast.error("Ошибка подключения к комнате");
             }
         );
-    };
+    }, [id, token, username, handleVideoControl, navigate, handleUserRemoval]);
 
+    const disconnectFromRoom = useCallback(async (shouldNavigate = false) => {
+        if (stompClient) {
+            try {
+                if (connected) {
+                    // Отправляем сообщение о выходе
+                    stompClient.send(
+                        "/app/leave",
+                        {},
+                        JSON.stringify({ username, roomId: id, type: "LEAVE" })
+                    );
+
+                    // Даем время для отправки сообщения
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                }
+
+                // Делаем отключение асинхронным
+                await new Promise((resolve) => {
+                    stompClient.disconnect(() => {
+                        console.log("WebSocket соединение завершено.");
+                        setConnected(false);
+                        setStompClient(null);
+                        setParticipants([]);
+                        connectionAttemptedRef.current = false;
+                        setAccessGranted(false);
+                        resolve();
+                    });
+                });
+
+                // Очистка интервала синхронизации
+                if (syncIntervalRef.current) {
+                    clearInterval(syncIntervalRef.current);
+                    syncIntervalRef.current = null;
+                }
+
+                // Перенаправление после успешного отключения
+                if (shouldNavigate) {
+                    navigate("/");
+                }
+            } catch (error) {
+                console.error("Ошибка при отключении от комнаты:", error);
+                connectionAttemptedRef.current = false;
+
+                if (shouldNavigate) {
+                    navigate("/");
+                }
+            }
+        } else if (shouldNavigate) {
+            navigate("/");
+        }
+    }, [stompClient, connected, username, id, navigate]);
 
 
     useEffect(() => {
-        // Очистка доступа при смене комнаты
-        setAccessGranted(false);
-        setPassword(""); // Сброс введенного пароля
+        const handleBeforeUnload = () => {
+            if (stompClient && connected) {
+                // Синхронная отправка при закрытии страницы
+                navigator.sendBeacon(
+                    `${process.env.REACT_APP_API_URL}/rooms/${id}/leave`,
+                    JSON.stringify({ username })
+                );
+            }
+        };
+
+        window.addEventListener('beforeunload', handleBeforeUnload);
+
+        return () => {
+            window.removeEventListener('beforeunload', handleBeforeUnload);
+        };
+    }, [stompClient, connected, id, username]);
+
+    useEffect(() => {
         loadRoomDetails();
-    }, [id]);
+
+        return () => {
+            disconnectFromRoom();
+        };
+    }, []);
 
     const loadRoomDetails = () => {
         axios
-            .get(`http://localhost:8080/api/rooms/${id}`, {
+            .get(`${process.env.REACT_APP_API_URL}/rooms/${id}`, {
                 headers: { Authorization: `Bearer ${token}` },
             })
             .then((response) => {
@@ -146,10 +575,10 @@ const Room = () => {
     };
 
     useEffect(() => {
-        if (accessGranted) {
+        if (accessGranted && !connected && !stompClient && !connectionAttemptedRef.current) {
             connectToRoom();
         }
-    }, [accessGranted]);
+    }, [accessGranted, connected, stompClient, connectToRoom]);
 
 
     const handleRoomUpdate = (updatedRoom) => {
@@ -163,7 +592,7 @@ const Room = () => {
     const checkPassword = () => {
         axios
             .post(
-                `http://localhost:8080/api/rooms/${id}/check-password`,
+                `${process.env.REACT_APP_API_URL}/rooms/${id}/check-password`,
                 { password },
                 { headers: { Authorization: `Bearer ${token}` } }
             )
@@ -180,50 +609,24 @@ const Room = () => {
             });
     };
 
-    const disconnectFromRoom = async () => {
-        if (stompClient) {
-            try {
-                if (connected) {
-                    stompClient.send(
-                        "/app/leave",
-                        {},
-                        JSON.stringify({ username, roomId: id, type: "LEAVE" })
-                    );
-                }
-                stompClient.disconnect(() => {
-                    console.log("WebSocket соединение завершено.");
-                    setConnected(false);
-                    setStompClient(null);
-                    setParticipants([]); // Сбрасываем участников
-                });
-            } catch (error) {
-                console.error("Ошибка при отключении от комнаты:", error);
-            }
-        } else {
-            console.warn("Нет активного STOMP клиента для отключения.");
-        }
-    };
-
     useEffect(() => {
-        axios
-            .get(`http://localhost:8080/api/rooms/${id}/video-state`, {
+        if (accessGranted && !connected) {
+            // Загружаем состояние только один раз при получении доступа
+            axios.get(`${process.env.REACT_APP_API_URL}/rooms/${id}/video-state`, {
                 headers: { Authorization: `Bearer ${token}` },
             })
-            .then((response) => {
-                const state = response.data;
-                console.log("Состояние видео:", state);
-                if (state.videoUrl) {
-                    setVideoUrl(state.videoUrl);
-                    playerRef.current?.seekTo(state.timestamp);
-                    setIsPlaying(state.type === "PLAY");
-                } else {
-                    console.warn("Видео URL не установлен.");
-                }
-            })
-            .catch((error) => {
-                console.error("Ошибка получения состояния видео:", error);
-            });
-    }, [id]);
+                .then((response) => {
+                    const state = response.data;
+                    if (state.videoUrl) {
+                        setVideoUrl(state.videoUrl);
+                        // Не вызываем playerRef здесь, состояние установится через WebSocket
+                    }
+                })
+                .catch((error) => {
+                    console.error("Ошибка получения состояния видео:", error);
+                });
+        }
+    }, [accessGranted, connected, id, token]);
 
     useEffect(() => {
         const switchRoom = async () => {
@@ -245,71 +648,112 @@ const Room = () => {
         switchRoom();
     }, [id]);
 
+    useEffect(() => {
+        if (playerRef.current && isPlaying) {
+            playerRef.current.play();
+        } else if (playerRef.current && !isPlaying) {
+            playerRef.current.pause();
+        }
+    }, [isPlaying]);
 
 
     const handleVideoUrlChange = (e) => {
         setVideoUrl(e.target.value);
     };
 
-    const updateVideoUrl = () => {
-        if (!stompClient) {
-            console.error("WebSocket не подключен");
-            return;
-        }
+    const updateVideoUrlWithSource = useCallback((url) => {
+        if (!stompClient) return;
 
         stompClient.send(`/app/video/${id}`, {}, JSON.stringify({
             roomId: id,
-            videoUrl,
+            videoUrl: url,
             type: "UPDATE_URL",
+            timestamp: 0,
+            initiator: username,
+            sentAt: Date.now(),
+            playing: false
         }));
 
-        setVideoUrl(videoUrl); // Обновление состояния
-    };
+        if (playerRef.current) {
+            playerRef.current.seekTo(0);
+            playerRef.current.pause();
+            setIsPlaying(false);
+        }
+    }, [stompClient, id, username]);
 
-    const handlePlay = () => {
+    const updateVideoUrl = useCallback(() => {
+        if (!videoUrl.trim()) {
+            toast.error("Пожалуйста, введите URL видео");
+            return;
+        }
+
+        updateVideoUrlWithSource(videoUrl);
+    }, [videoUrl, updateVideoUrlWithSource]);
+
+    const handlePlay = useCallback(() => {
         setIsPlaying(true);
         if (!stompClient) {
             console.error("WebSocket не подключен");
             return;
         }
 
+        const currentTime = playerRef.current?.getCurrentTime() || 0;
         console.log("Отправка события PLAY");
         stompClient.send(`/app/video/${id}`, {}, JSON.stringify({
             roomId: id,
             type: "PLAY",
+            timestamp: currentTime,
+            initiator: username,
+            sentAt: Date.now(),
+            playing: true
         }));
-    };
+    }, [stompClient, id, username]);
 
-    const handlePause = () => {
+    const handlePause = useCallback(() => {
+        console.log('handlePause called in Room component');
         setIsPlaying(false);
         if (!stompClient) {
             console.error("WebSocket не подключен");
             return;
         }
 
-        console.log("Отправка события PAUSE");
+        const currentTime = playerRef.current?.getCurrentTime() || 0;
+        console.log("Отправка события PAUSE, currentTime:", currentTime);
         stompClient.send(`/app/video/${id}`, {}, JSON.stringify({
             roomId: id,
             type: "PAUSE",
+            timestamp: currentTime,
+            initiator: username,
+            sentAt: Date.now(),
+            playing: false
         }));
-    };
+    }, [stompClient, id, username]);
 
-    const handleSeek = (timestamp) => {
-        if (!stompClient) {
-            console.error("WebSocket не подключен");
+    const handleSeek = useCallback((timestamp) => {
+        // Ignore very small movements (less than 0.5 seconds)
+        if (lastSeekTimeRef.current &&
+            Math.abs(lastSeekTimeRef.current - timestamp) < 0.5) {
             return;
         }
 
-        console.log("Отправка события SEEK", timestamp);
-        stompClient.send(`/app/video/${id}`, {}, JSON.stringify({
-            roomId: id,
-            timestamp,
-            type: "SEEK",
-        }));
-    };
+        // Update last seek time
+        lastSeekTimeRef.current = timestamp;
+
+        // Only send to WebSocket if we're connected and not an auto-generated event
+        if (stompClient && connected) {
+            stompClient.send(`/app/video/${id}`, {}, JSON.stringify({
+                roomId: id,
+                timestamp,
+                type: "SEEK",
+                initiator: username,
+                sentAt: Date.now(),
+                playing: isPlaying
+            }));
+        }
+    }, [stompClient, connected, id, username, isPlaying]);
 
     const deleteRoom = () => {
-        axios.delete(`http://localhost:8080/api/rooms/${id}`, {
+        axios.delete(`${process.env.REACT_APP_API_URL}/rooms/${id}`, {
             headers: { Authorization: `Bearer ${token}` },
         }).then(() => {
             toast.success("Комната успешно удалена!");
@@ -344,42 +788,18 @@ const Room = () => {
 
     const removeParticipant = (participant) => {
         if (stompClient && connected) {
+            // Убираем initiator из запроса, так как он теперь берется из WebSocket заголовков
             stompClient.send(`/app/remove-participant/${id}`, {}, JSON.stringify({
-                username: participant,
+                username: participant
             }));
-            toast.success(`${participant} удален из комнаты.`);
+
+            console.log(`Отправлен запрос на удаление участника: ${participant}`);
+            // Убираем toast.success отсюда, так как успех будет приходить от сервера
         } else {
             console.error("Попытка удалить участника без подключения.");
+            toast.error("Ошибка подключения. Попробуйте позже.");
         }
     };
-
-    useEffect(() => {
-        if (!stompClient || !connected) return;
-
-        const participantSubscription = stompClient.subscribe(
-            `/topic/participants/${id}`,
-            (message) => {
-                try {
-                    const updatedParticipants = JSON.parse(message.body);
-                    setParticipants(updatedParticipants);
-                } catch (error) {
-                    console.error("Ошибка обработки участников:", error);
-                }
-            }
-        );
-
-        // Отправка события о присоединении
-        stompClient.send(
-            "/app/join",
-            {},
-            JSON.stringify({ username, roomId: id, type: "JOIN" })
-        );
-
-        return () => {
-            // Удаление подписки при размонтировании
-            if (participantSubscription) participantSubscription.unsubscribe();
-        };
-    }, [stompClient, connected, id]);
 
 
     const handleCancel = () => {
@@ -393,6 +813,50 @@ const Room = () => {
     if (!room) {
         return <p>Загрузка комнаты...</p>;
     }
+
+    const renderSyncButton = () => {
+        // Проверяем, является ли текущий пользователь владельцем комнаты
+        if (room && room.owner === username) {
+            return (
+                <button
+                    onClick={requestForceSync}
+                    className="group flex items-center justify-start w-8 hover:w-48 h-12 text-neutral-500 hover:text-green-600 dark:hover:text-green-400 rounded-full hover:bg-green-100 dark:hover:bg-green-900 transition-all duration-300 overflow-hidden"
+                >
+                    <div className='flex items-center justify-center w-full'>
+                        <FaSync className="w-5 h-5 mr-1" />
+                        <span className="hidden group-hover:block">Синхронизировать</span>
+                    </div>
+                </button>
+            );
+        }
+        return null;
+    };
+
+    if (isRemovedModalOpen) {
+        return <RemovedFromRoomModal isOpen={true} message={removalMessage} />;
+    }
+
+
+    const renderVideoPlayer = () => {
+        if (!accessGranted) return null;
+
+        return (
+            <div className="relative w-full h-full">
+                <div className="video-container w-full h-full">
+                    <VideoPlayer
+                        ref={playerRef}
+                        url={videoUrl}
+                        playing={isPlaying}
+                        onPlay={handlePlay}
+                        onPause={handlePause}
+                        onSeek={handleSeek}
+                        onError={handleVideoError}
+                    />
+                </div>
+            </div>
+        );
+    };
+
 
     if (!accessGranted) {
         if (room.hasPassword) {
@@ -462,21 +926,27 @@ const Room = () => {
                         <div className="flex -space-x-3">
                             {participants.slice(0, 3).map((participant, index) => (
                                 <div key={index} className="relative group">
-                                    <a href={`/profile/${participant}`} className="focus:outline-none">
+                                    <Link to={`/profile/${participant}`} className="focus:outline-none">
                                         <img
-                                            src={participant.avatar ? `http://localhost:8080${participant.avatar}` : `https://ui-avatars.com/api/?name=${participant}&background=random&rounded=true`}
+                                            src={participant.avatar || `https://ui-avatars.com/api/?name=${participant}&background=random&rounded=true`}
                                             alt={`${participant} avatar`}
-                                            className="w-7 h-7 rounded-full border-2 border-white dark:border-neutral-900"
+                                            className="w-7 h-7 rounded-full border-2 border-white dark:border-neutral-900 transition-transform duration-200 group-hover:scale-110"
                                         />
-                                    </a>
+                                    </Link>
                                     <div
-                                        className="absolute top-10 left-1/2 transform -translate-x-1/2 w-32 p-2 bg-white dark:bg-neutral-800 text-center rounded-md shadow-lg opacity-0 group-hover:opacity-100 transition-opacity z-10"
+                                        className="absolute top-10 left-1/2 transform -translate-x-1/2 w-36 p-3 bg-white dark:bg-neutral-800 text-center rounded-lg shadow-xl border border-neutral-200 dark:border-neutral-700 opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-300 z-20 before:content-[''] before:absolute before:-top-1 before:left-1/2 before:transform before:-translate-x-1/2 before:w-3 before:h-3 before:bg-white before:dark:bg-neutral-800 before:border-l before:border-t before:border-neutral-200 before:dark:border-neutral-700 before:rotate-45"
                                     >
-                                        <span className="text-sm text-neutral-900 dark:text-white">{participant}</span>
+                    <span className="text-sm font-medium text-neutral-900 dark:text-white block mb-2">
+                        {participant}
+                    </span>
                                         {room.owner === username && (
                                             <button
-                                                className="block mt-1 text-xs text-red-600 dark:text-red-400 hover:underline"
-                                                onClick={() => removeParticipant(participant)}
+                                                className="w-full px-2 py-1 text-xs text-white bg-red-500 hover:bg-red-600 rounded-md transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-red-300"
+                                                onClick={(e) => {
+                                                    e.preventDefault();
+                                                    e.stopPropagation();
+                                                    removeParticipant(participant);
+                                                }}
                                             >
                                                 Удалить
                                             </button>
@@ -486,7 +956,7 @@ const Room = () => {
                             ))}
                             {participants.length > 3 && (
                                 <button
-                                    className="flex items-center justify-center w-7 h-7 rounded-full border-2 border-white dark:border-neutral-900 bg-gray-200 dark:bg-neutral-700 text-sm text-neutral-800 dark:text-white ml-2"
+                                    className="flex items-center justify-center w-7 h-7 rounded-full border-2 border-white dark:border-neutral-900 bg-gray-200 dark:bg-neutral-700 text-sm text-neutral-800 dark:text-white ml-2 hover:bg-gray-300 dark:hover:bg-neutral-600 transition-colors duration-200"
                                     onClick={toggleParticipantsModal}
                                 >
                                     <i className="fas fa-ellipsis-h"></i>
@@ -496,28 +966,38 @@ const Room = () => {
                     </div>
 
                     {isParticipantsModalOpen && (
-                        <div className="fixed inset-0 flex items-center justify-center bg-black bg-opacity-50 z-50">
-                            <div className="bg-white dark:bg-neutral-900 p-6 rounded-lg shadow-lg w-80 max-w-full">
-                                <h3 className="text-lg font-medium text-neutral-900 dark:text-white mb-4">
-                                    Все участники
-                                </h3>
-                                <div className="flex flex-col gap-2 mt-2">
+                        <div className="fixed inset-0 flex items-center justify-center bg-black bg-opacity-50 z-50 backdrop-blur-sm">
+                            <div className="bg-white dark:bg-neutral-900 p-6 rounded-xl shadow-2xl w-80 max-w-full border border-neutral-200 dark:border-neutral-700 animate-in fade-in-0 zoom-in-95 duration-200">
+                                <div className="flex items-center justify-between mb-4">
+                                    <h3 className="text-lg font-semibold text-neutral-900 dark:text-white">
+                                        Все участники
+                                    </h3>
+                                    <button
+                                        className="text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300 transition-colors duration-200"
+                                        onClick={toggleParticipantsModal}
+                                    >
+                                        <i className="fas fa-times text-lg"></i>
+                                    </button>
+                                </div>
+                                <div className="flex flex-col gap-3 mt-2 max-h-64 overflow-y-auto">
                                     {participants.map((participant, index) => (
                                         <div
                                             key={index}
-                                            className="flex items-center gap-2 p-2 bg-neutral-100 dark:bg-neutral-800 rounded-md"
+                                            className="flex items-center gap-3 p-3 bg-neutral-50 dark:bg-neutral-800 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-750 transition-colors duration-200"
                                         >
-                                            <Link to={`/profile/${participant}`} className="focus:outline-none">
+                                            <Link to={`/profile/${participant}`} className="focus:outline-none focus:ring-2 focus:ring-blue-300 rounded-full">
                                                 <img
                                                     src={`https://ui-avatars.com/api/?name=${participant}&background=random&rounded=true`}
                                                     alt={`${participant} avatar`}
-                                                    className="w-8 h-8 rounded-full"
+                                                    className="w-10 h-10 rounded-full hover:scale-105 transition-transform duration-200"
                                                 />
                                             </Link>
-                                            <span className="text-sm text-neutral-900 dark:text-white">{participant}</span>
+                                            <span className="text-sm font-medium text-neutral-900 dark:text-white flex-1">
+                            {participant}
+                        </span>
                                             {room.owner === username && (
                                                 <button
-                                                    className="ml-auto text-xs text-red-600 dark:text-red-400 hover:underline"
+                                                    className="px-3 py-1 text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-md transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-red-300"
                                                     onClick={() => removeParticipant(participant)}
                                                 >
                                                     Удалить
@@ -527,7 +1007,7 @@ const Room = () => {
                                     ))}
                                 </div>
                                 <button
-                                    className="mt-4 px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-500"
+                                    className="mt-6 w-full px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-lg transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-blue-300"
                                     onClick={toggleParticipantsModal}
                                 >
                                     Закрыть
@@ -538,6 +1018,8 @@ const Room = () => {
                 </div>
 
                 <div className="flex items-center space-x-3">
+                    <PingCounter latency={latency}/>
+                    {renderSyncButton()}
                     {room.owner === username && (
                         <button
                             onClick={toggleSettingsModal}
@@ -547,7 +1029,7 @@ const Room = () => {
                             <span
                                 className="ml-4 opacity-0 group-hover:opacity-100 transition-opacity duration-300 text-sm">
                                 Настройки
-                        </span>
+                            </span>
                         </button>
                     )}
                     <button
@@ -557,8 +1039,8 @@ const Room = () => {
                         <i className="fas fa-edit text-xl ml-4"></i>
                         <span
                             className="ml-4 opacity-0 group-hover:opacity-100 transition-opacity duration-300 text-sm">
-                        Обновить URL
-                    </span>
+                            Обновить URL
+                        </span>
                     </button>
                     <button
                         onClick={copyRoomLink}
@@ -567,8 +1049,8 @@ const Room = () => {
                         <i className="fas fa-link text-xl ml-4"></i>
                         <span
                             className="ml-4 opacity-0 group-hover:opacity-100 transition-opacity duration-300 text-sm">
-                        Копировать ссылку
-                    </span>
+                            Копировать ссылку
+                        </span>
                     </button>
                     {room.owner === username && (
                         <button
@@ -578,19 +1060,19 @@ const Room = () => {
                             <i className="fas fa-trash-alt text-xl ml-4"></i>
                             <span
                                 className="ml-2 opacity-0 group-hover:opacity-100 transition-opacity duration-300 text-sm">
-                            Удалить комнату
-                        </span>
+                                Удалить комнату
+                            </span>
                         </button>
                     )}
                     <button
-                        onClick={() => navigate("/")}
+                        onClick={() => disconnectFromRoom(true)}
                         className="group flex items-center justify-start w-12 hover:w-40 h-12 text-red-500 hover:text-red-500 dark:hover:text-red-300 rounded-full hover:bg-red-200 dark:hover:bg-red-700 transition-all duration-300 overflow-hidden"
                     >
                         <i className="fas fa-sign-out-alt text-xl ml-4"></i>
                         <span
                             className="ml-4 opacity-0 group-hover:opacity-100 transition-opacity duration-300 text-sm">
-                        Выйти
-                    </span>
+                            Выйти
+                        </span>
                     </button>
                 </div>
             </div>
@@ -598,17 +1080,7 @@ const Room = () => {
             <div className="flex flex-grow">
                 <div className="flex-1 bg-white dark:bg-black">
                     {videoUrl ? (
-                        <VideoPlayer
-                            ref={playerRef}
-                            url={videoUrl}
-                            playing={isPlaying}
-                            controls
-                            width="100%"
-                            height="100%"
-                            onPlay={handlePlay}
-                            onPause={handlePause}
-                            onSeek={(time) => handleSeek(time)}
-                        />
+                        renderVideoPlayer()
                     ) : (
                         <div
                             className="flex flex-col items-center justify-center h-full bg-neutral-200 dark:bg-neutral-800 text-center p-6">
@@ -648,13 +1120,12 @@ const Room = () => {
 
                                 <p className="mt-4 text-sm text-neutral-500 dark:text-neutral-400">
                                     Не знаете, какой URL указать? <Link to="/help"
-                                                                     className="text-blue-600 hover:underline focus:underline dark:text-blue-400">
+                                                                        className="text-blue-600 hover:underline focus:underline dark:text-blue-400">
                                     Посмотреть примеры
                                 </Link>.
                                 </p>
                             </motion.div>
                         </div>
-
                     )}
 
                     <AnimatePresence>
@@ -700,8 +1171,6 @@ const Room = () => {
                             </motion.div>
                         )}
                     </AnimatePresence>
-
-
                 </div>
                 <div className="w-auto max-w-xl">
                     <Chat stompClient={stompClient} roomId={id} username={username} participants={participants}/>
@@ -757,7 +1226,6 @@ const Room = () => {
                     </motion.div>
                 )}
             </AnimatePresence>
-
         </div>
     );
 

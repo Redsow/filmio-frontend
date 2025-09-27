@@ -12,7 +12,11 @@ const UserProfile = () => {
     useEffect(() => {
         const fetchProfile = async () => {
             try {
-                const response = await fetch(`http://localhost:8080/api/users/${username}`);
+                const response = await fetch(`${process.env.REACT_APP_API_URL}/users/${username}`, {
+                    headers: {
+                        Authorization: `Bearer ${localStorage.getItem("token")}`,
+                    },
+                });
                 if (!response.ok) {
                     throw new Error("Не удалось загрузить данные профиля");
                 }
@@ -45,7 +49,7 @@ const UserProfile = () => {
     };
 
     return (
-        <div className="min-h-screen bg-neutral-100 dark:bg-neutral-900 text-neutral-900 dark:text-white flex flex-col items-center py-12">
+        <div className="text-neutral-900 dark:text-white flex flex-col items-center py-12">
             <div className="w-full max-w-4xl bg-white dark:bg-neutral-800 rounded-3xl shadow-2xl p-8">
                 <div className="flex justify-between items-center mb-6">
                     <button
@@ -59,10 +63,7 @@ const UserProfile = () => {
                 <div className="flex flex-col items-center gap-6 mb-8">
                     <img
                         src={
-                            profile.avatarUrl
-                                ? `http://localhost:8080${profile.avatarUrl}`
-                                : `https://ui-avatars.com/api/?name=${profile.username}&background=random&rounded=true`
-                        }
+                            profile.avatarUrl}
                         alt={`${profile.username}'s avatar`}
                         className="w-40 h-40 rounded-full border-4 border-neutral-200 dark:border-neutral-800 shadow-xl cursor-pointer"
                         onClick={handleImageClick}
@@ -123,10 +124,7 @@ const UserProfile = () => {
                     <div className="relative bg-transparent p-4 flex justify-center items-center">
                         <img
                             src={
-                                profile.avatarUrl
-                                    ? `http://localhost:8080${profile.avatarUrl}`
-                                    : `https://ui-avatars.com/api/?name=${profile.username}&background=random&rounded=true`
-                            }
+                                profile.avatarUrl}
                             alt="Full avatar"
                             className="max-w-3xl max-h-[90vh] object-contain rounded-lg shadow-xl"
                         />
